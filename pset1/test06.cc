@@ -31,4 +31,4 @@ int main() {
 
 //! ???
 //! alloc count: active          5   total         10   fail          1
-//! alloc size:  active        ???   total         55   fail ??{4294967095|18446744073709551415}??
+//! alloc size:  active        ???   total         55   fail        ???

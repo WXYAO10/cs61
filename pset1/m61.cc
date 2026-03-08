@@ -7,6 +7,15 @@
 #include <cassert>
 #include <sys/mman.h>
 
+unsigned long long ntotal = 0;
+unsigned long long nfail = 0;
+unsigned long long nactive = 0;
+unsigned long long total_size = 0;
+uintptr_t heap_min;
+uintptr_t heap_max;
+
+
+
 
 struct m61_memory_buffer {
     char* buffer;
@@ -46,14 +55,28 @@ m61_memory_buffer::~m61_memory_buffer() {
 void* m61_malloc(size_t sz, const char* file, int line) {
     (void) file, (void) line;   // avoid uninitialized variable warnings
     // Your code here.
-    if (default_buffer.pos + sz > default_buffer.size) {
+    if ((sz > SIZE_MAX - default_buffer.pos) || (default_buffer.pos + sz > default_buffer.size)) {
         // Not enough space left in default buffer for allocation
+        nfail++;
         return nullptr;
     }
 
     // Otherwise there is enough space; claim the next `sz` bytes
     void* ptr = &default_buffer.buffer[default_buffer.pos];
     default_buffer.pos += sz;
+
+    unsigned long res = (uintptr_t) ptr % alignof(std::max_align_t);
+
+    if (res != 0) {
+        ptr += alignof(std::max_align_t) - res;
+        default_buffer.pos += alignof(std::max_align_t) - res;
+    }
+
+    ntotal++;
+    nactive++;
+    total_size += sz;
+
+    heap_max = (uintptr_t) ptr + sz;
     return ptr;
 }
 
@@ -68,6 +91,10 @@ void m61_free(void* ptr, const char* file, int line) {
     // avoid uninitialized variable warnings
     (void) ptr, (void) file, (void) line;
     // Your code here. The handout code does nothing!
+    if (ptr != nullptr) {
+        nactive--;
+    }
+
 }
 
 
@@ -80,6 +107,15 @@ void m61_free(void* ptr, const char* file, int line) {
 
 void* m61_calloc(size_t count, size_t sz, const char* file, int line) {
     // Your code here (not needed for first tests).
+    if ((count == 0)||(sz == 0)) {
+        return nullptr;
+    }
+    
+    if (count > ((default_buffer.size - default_buffer.pos) / sz) || sz > ((default_buffer.size - default_buffer.pos) / count)) {
+        nfail++;
+        return nullptr;
+    }
+
     void* ptr = m61_malloc(count * sz, file, line);
     if (ptr) {
         memset(ptr, 0, count * sz);
@@ -91,11 +127,21 @@ void* m61_calloc(size_t count, size_t sz, const char* file, int line) {
 /// m61_get_statistics()
 ///    Return the current memory statistics.
 
+
+
+
 m61_statistics m61_get_statistics() {
     // Your code here.
     // The handout code sets all statistics to enormous numbers.
     m61_statistics stats;
-    memset(&stats, 255, sizeof(m61_statistics));
+    memset(&stats, 0, sizeof(m61_statistics));
+    stats.ntotal = ntotal;
+    stats.nfail = nfail;
+    stats.nactive = nactive;
+    stats.total_size = total_size;
+    stats.heap_min = (uintptr_t) default_buffer.buffer;
+    stats.heap_max = heap_max;
+
     return stats;
 }
 
