@@ -23,6 +23,9 @@ int main() {
     size_t n = 0;
     while (n != nmax) {
         ptrs[n] = m61_malloc(850);
+        if (not ptrs[n]) {
+            printf("%lu\n", n);
+        }
         assert(ptrs[n]);
         ++n;
     }

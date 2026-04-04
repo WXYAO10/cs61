@@ -18,4 +18,4 @@ int main() {
 }
 
 //! alloc count: active          5   total         10   fail          1
-//! alloc size:  active          0   total         55   fail          0
+//! alloc size:  active         40   total         55   fail          0
