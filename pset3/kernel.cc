@@ -1,7 +1,9 @@
 #include "kernel.hh"
 #include "k-apic.hh"
 #include "k-vmiter.hh"
+#include "lib.hh"
 #include "obj/k-firstprocess.h"
+#include "x86-64.h"
 #include <atomic>
 
 // kernel.cc
@@ -63,14 +65,23 @@ void kernel_start(const char* command) {
     // (re-)initialize kernel page table
     for (uintptr_t addr = 0; addr < MEMSIZE_PHYSICAL; addr += PAGESIZE) {
         int perm = PTE_P | PTE_W | PTE_U;
+        int perm_kernel = PTE_P | PTE_W;
+
         if (addr == 0) {
             // nullptr is inaccessible even to the kernel
             perm = 0;
         }
+        else if (addr >= KERNEL_START_ADDR && addr < PROC_START_ADDR && addr != CONSOLE_ADDR) {
+            int r = vmiter(kernel_pagetable, addr).try_map(addr, perm_kernel);
+            assert (r == 0);
+        }
+        else {
         // install identity mapping
-        int r = vmiter(kernel_pagetable, addr).try_map(addr, perm);
-        assert(r == 0); // mappings during kernel_start MUST NOT fail
-                        // (Note that later mappings might fail!!)
+            int r = vmiter(kernel_pagetable, addr).try_map(addr, perm);
+            assert(r == 0); // mappings during kernel_stSart MUST NOT fail
+                            // (Note that later mappings might fail!!)
+
+        }
     }
 
     // set up process descriptors
@@ -104,7 +115,7 @@ void kernel_start(const char* command) {
 //
 //    The allocator selects from physical pages that can be allocated for
 //    process use (so not reserved pages or kernel data), and from physical
-//    pages that are currently unused (`physpages[N].refcount == 0`).
+//    pages that are currently unused (`physpages[N].t == 0`).
 //
 //    On WeensyOS, `kalloc` is a page-based allocator: if `sz > PAGESIZE`
 //    the allocation fails; if `sz < PAGESIZE` it allocates a whole page
@@ -119,7 +130,7 @@ void* kalloc(size_t sz) {
         return nullptr;
     }
 
-    int pageno = 0;
+    static int pageno = 0;
     int page_increment = 1;
     // In the handout code, `kalloc` returns the first free page.
     // Alternate search strategies can be faster and/or expose bugs elsewhere.
@@ -153,8 +164,23 @@ void* kalloc(size_t sz) {
 //    If `kptr == nullptr` does nothing.
 
 void kfree(void* kptr) {
-    (void) kptr;
-    assert(false /* your code here */);
+    if (kptr == nullptr) {
+        return;
+    }
+
+    uintptr_t pa = reinterpret_cast<uintptr_t>(kptr);
+
+    int pageno = pa / PAGESIZE;
+
+    if (physpages[pageno].refcount == 0) {
+        log_printf("kfree hits refcount 0 page at %p\n", pa);
+        return;
+    }
+
+    physpages[pageno].refcount = 0;
+    
+    memset(kptr, 0xCC, PAGESIZE);
+    return;
 }
 
 
@@ -167,44 +193,101 @@ void process_setup(pid_t pid, const char* program_name) {
     init_process(&ptable[pid], 0);
 
     // initialize process page table
-    ptable[pid].pagetable = kernel_pagetable;
+    ptable[pid].pagetable = kalloc_pagetable();
+    
+    for (vmiter it(kernel_pagetable, 0x000000); it.va() < MEMSIZE_PHYSICAL; it += PAGESIZE) {
+        int perm = PTE_P | PTE_W | PTE_U;
+
+        if (it.va() == 0) {
+            int r = vmiter(ptable[pid].pagetable, it.va()).try_map(it.pa(), 0); 
+            assert (r == 0); 
+        }
+        else if (it.va() < KERNEL_START_ADDR) {
+            int r = vmiter(ptable[pid].pagetable, it.va()).try_map(it.pa(), PTE_P); 
+            assert (r == 0); // first the kernel + loose pages are mapped to themselves in process setup
+        }
+        else if (it.va() >= KERNEL_START_ADDR && it.va() < PROC_START_ADDR) {
+            int r = vmiter(ptable[pid].pagetable, it.va()).try_map(it.pa(), it.perm()); 
+            assert (r == 0); // first the kernel + loose pages are mapped to themselves in process setup
+        }
+
+        if (it.va() == CONSOLE_ADDR) {
+            int r = vmiter(ptable[pid].pagetable, it.va()).try_map(it.pa(), perm);
+            assert (r == 0);
+        }
+    }
 
     // obtain reference to program image
     // (The program image models the process executable.)
     program_image pgm(program_name);
+    
 
     // allocate and map process memory as specified in program image
     for (auto seg = pgm.begin(); seg != pgm.end(); ++seg) {
+        size_t n = 0;
         for (uintptr_t a = round_down(seg.va(), PAGESIZE);
              a < seg.va() + seg.size();
              a += PAGESIZE) {
             // `a` is the process virtual address for the next code/data page
             // (The handout code requires that the corresponding physical
             // address is currently free.)
-            assert(physpages[a / PAGESIZE].refcount == 0);
-            ++physpages[a / PAGESIZE].refcount;
-        }
-    }
+            int perm = PTE_P | PTE_W | PTE_U;
+            int read_only = PTE_P | PTE_U;
 
-    // copy instructions and data from program image into process memory
-    for (auto seg = pgm.begin(); seg != pgm.end(); ++seg) {
-        memset(reinterpret_cast<void*>(seg.va()), 0, seg.size());
-        memcpy(reinterpret_cast<void*>(seg.va()), seg.data(), seg.data_size());
+            void* phys_ptr = kalloc(PAGESIZE);
+            if (seg.writable()) {
+                int r2 = vmiter(ptable[pid].pagetable, a).try_map(phys_ptr, perm); // if this is one of the loose pages, then another va might map to it
+                assert (r2 == 0);
+            }
+            else {
+                int r3 = vmiter(ptable[pid].pagetable, a).try_map(phys_ptr, read_only);
+                assert (r3 == 0);
+            }
+
+            memset(phys_ptr, 0, PAGESIZE);
+
+            size_t copy_size = 0;
+
+            size_t offset = 0;
+            if (a <= seg.va()) {    
+                offset = seg.va() - a;
+            }
+           
+
+            if ((n != seg.data_size())) {
+                if (seg.data_size() - n >= PAGESIZE - offset) {
+                    copy_size = PAGESIZE - offset;
+                }
+                else {
+                    copy_size = seg.data_size() - n - offset;
+                }
+                memcpy(reinterpret_cast<void*>((char*)phys_ptr + offset), seg.data() + n, copy_size);
+                n += copy_size;
+            }
+        }
     }
 
     // mark entry point
     ptable[pid].regs.reg_rip = pgm.entry();
 
+
     // allocate and map stack segment
     // Compute process virtual address for stack page
-    uintptr_t stack_addr = PROC_START_ADDR + PROC_SIZE * pid - PAGESIZE;
+    uintptr_t stack_addr = MEMSIZE_VIRTUAL - PAGESIZE;
+    int perm = PTE_P|PTE_W|PTE_U;
+
     // The handout code requires that the corresponding physical address
     // is currently free.
-    assert(physpages[stack_addr / PAGESIZE].refcount == 0);
-    ++physpages[stack_addr / PAGESIZE].refcount;
-    ptable[pid].regs.reg_rsp = stack_addr + PAGESIZE;
+    void* stack_phys_addr = kalloc(PAGESIZE);
+    log_printf("stack phys addr is %p, stack addr is %p\n", stack_phys_addr, stack_addr);
+    memset(stack_phys_addr, 0, PAGESIZE);
+
+    int r4 = vmiter(ptable[pid].pagetable, stack_addr).try_map(stack_phys_addr, perm);
+    assert (r4 == 0);
+    
 
     // mark process as runnable
+    ptable[pid].regs.reg_rsp = stack_addr + PAGESIZE;
     ptable[pid].state = P_RUNNABLE;
 }
 
@@ -287,6 +370,8 @@ void exception(regstate* regs) {
 
 
 int syscall_page_alloc(uintptr_t addr);
+int syscall_fork(); // why do we declare before?
+int syscall_exit();
 
 
 // syscall(regs)
@@ -340,6 +425,13 @@ uintptr_t syscall(regstate* regs) {
     case SYSCALL_PAGE_ALLOC:
         return syscall_page_alloc(current->regs.reg_rdi);
 
+    case SYSCALL_FORK:
+        return syscall_fork();
+
+    case SYSCALL_EXIT:
+        return syscall_exit();
+
+
     default:
         proc_panic(current, "Unhandled system call %ld (pid=%d, rip=%p)!\n",
                    regs->reg_rax, current->pid, regs->reg_rip);
@@ -353,13 +445,227 @@ uintptr_t syscall(regstate* regs) {
 // syscall_page_alloc(addr)
 //    Handles the SYSCALL_PAGE_ALLOC system call. This function
 //    should implement the specification for `sys_page_alloc`
-//    in `u-lib.hh` (but in the handout code, it does not).
+//    in `u-lib.hh` (but in the handout code, it does not).syscall_page_all
 
 int syscall_page_alloc(uintptr_t addr) {
-    assert(physpages[addr / PAGESIZE].refcount == 0);
-    ++physpages[addr / PAGESIZE].refcount;
-    memset(reinterpret_cast<void*>(addr), 0, PAGESIZE);
+    if ((addr % 4096 != 0) || (addr < PROC_START_ADDR) || (addr > MEMSIZE_VIRTUAL)) {
+        return -1;
+    }
+    void* phys_addr = kalloc(PAGESIZE);
+    
+    if (phys_addr == nullptr) {
+        return -1;
+    }
+
+    pid_t pid = current->pid;
+    int r = vmiter(ptable[pid].pagetable, addr).try_map(phys_addr, PTE_P|PTE_U|PTE_W);
+    if (r != 0) {
+        kfree(phys_addr);
+        log_printf("oom for sys page alloc!!");
+        return -1;
+    }
+
+    memset(phys_addr, 0, PAGESIZE);
     return 0;
+}
+
+int free_pagetable(pid_t pid) {
+    x86_64_pagetable* pt = ptable[pid].pagetable;
+    if (!pt) {
+        ptable[pid].state = P_FREE;
+        return 0;
+    }
+
+    for (vmiter it(pt,PROC_START_ADDR); it.va() < MEMSIZE_VIRTUAL; it += PAGESIZE) {
+        if (!it.present()) {
+            continue;
+        }
+
+        if ((it.pa() == CONSOLE_ADDR)||!allocatable_physical_address(it.pa())) {
+            continue;
+        }
+
+        int pageno = it.pa() / PAGESIZE;
+        if (physpages[pageno].refcount == 1) {
+            kfree(it.kptr());
+            log_printf("freed page %p, user page\n", it.pa());
+        }
+        else if (physpages[pageno].refcount > 0) {
+            physpages[pageno].refcount--;
+        }
+    }
+
+    for (ptiter it(pt); it.va() < MEMSIZE_VIRTUAL; it.next()) {
+        if (it.pa() == CONSOLE_ADDR) {
+            continue;
+        }
+        if (!allocatable_physical_address(it.pa())) {
+            continue;
+        }
+
+        int pageno = it.pa() / PAGESIZE;
+        if (physpages[pageno].refcount == 1) {
+            kfree(it.kptr());
+            log_printf("freed page %p, pt page\n", it.pa());
+        }
+        else {
+            if (physpages[pageno].refcount > 0) {
+                physpages[pageno].refcount--;
+            }
+        }
+    }
+
+    kfree(ptable[pid].pagetable);
+    log_printf("freed page %p, pt top page\n", ptable[pid].pagetable);
+
+
+    ptable[pid].pagetable = nullptr;
+    ptable[pid].state = P_FREE;
+    return 0;
+}
+
+
+int syscall_exit() {
+    pid_t pid = current->pid;
+    x86_64_pagetable* pt = ptable[pid].pagetable; // ptr to phys address of the top lv page table
+
+    log_printf("calling exit from %u\n", pid);
+
+    for (vmiter it(pt,PROC_START_ADDR); it.va() < MEMSIZE_VIRTUAL; it += PAGESIZE) {
+
+        if (it.pa() == CONSOLE_ADDR) {
+            continue;
+        }
+
+        if (!allocatable_physical_address(it.pa())) {
+            continue;
+        }
+
+        int pageno = it.pa() / PAGESIZE;
+        if (physpages[pageno].refcount == 1) {
+            kfree(it.kptr());
+        }
+        else {
+            if (physpages[pageno].refcount > 0) {
+                physpages[pageno].refcount--;
+            }
+        }
+    }
+
+    for (ptiter it(pt); it.va() < MEMSIZE_VIRTUAL; it.next()) {
+        if (it.pa() == CONSOLE_ADDR) {
+            continue;
+        }
+        if (!allocatable_physical_address(it.pa())) {
+            continue;
+        }
+
+        int pageno = it.pa() / PAGESIZE;
+        if (physpages[pageno].refcount == 1) {
+            kfree(it.kptr());
+        }
+        else {
+            if (physpages[pageno].refcount > 0) {
+                physpages[pageno].refcount--;
+            }
+        }
+
+    }
+
+    kfree((void *)pt);
+
+    ptable[pid].state = P_FREE;
+    schedule();
+    
+    return 0;
+
+}
+
+
+int syscall_fork() {
+    pid_t parent_pid = current->pid;
+    pid_t child_pid = 0;
+    bool found_pid = false;
+
+
+    for (pid_t i=1; i < MAXNPROC; i++) {
+        if (ptable[i].state == P_FREE && i!=0) {
+            child_pid = i;
+            found_pid = true;
+            break;
+        }
+    }    
+
+    if (found_pid == false) {
+        return -1;
+    }
+    
+    ptable[child_pid].pagetable = kalloc_pagetable();
+    if (ptable[child_pid].pagetable == nullptr) {
+        log_printf("oom for kalloc_pagetable!!!!!\n");
+        return -1;
+    }
+    else {
+        log_printf("allocated phys address %p, pagetable page\n", ptable[child_pid].pagetable);
+    }
+    
+    for (vmiter it(ptable[parent_pid].pagetable, 0); it.va() < MEMSIZE_VIRTUAL; it += PAGESIZE) {
+        if (!it.present()) {
+            continue;
+        }
+        
+        if (it.va() == 0) {
+            continue;
+        }
+
+
+        if (it.va() < PROC_START_ADDR) {
+            int r = vmiter(ptable[child_pid].pagetable, it.va()).try_map(it.pa(), it.perm());
+            if (r != 0) {
+                free_pagetable(child_pid);
+                return -1;
+            }
+        }
+        else if (!it.writable()) {
+            int r = vmiter(ptable[child_pid].pagetable, it.va()).try_map(it.pa(), it.perm());
+            if (r != 0) {
+                free_pagetable(child_pid);
+                return -1;
+            }
+
+            int pageno = it.pa() / PAGESIZE;
+            physpages[pageno].refcount++;
+        }
+        else if ((it.perm() & PTE_PWU) == PTE_PWU) {
+            void* phys_ptr = kalloc(PAGESIZE);
+
+            if (phys_ptr == nullptr) {
+                free_pagetable(child_pid);
+                return -1;
+            }
+            log_printf("allocated phys address %p, user page\n", phys_ptr);
+
+            int r = vmiter(ptable[child_pid].pagetable, it.va()).try_map(phys_ptr, it.perm());
+            if (r != 0) {
+                kfree(phys_ptr);
+                free_pagetable(child_pid);
+                return -1;
+            }
+
+            memcpy(phys_ptr, reinterpret_cast<void*>(it.pa()), PAGESIZE);
+        }
+        else {
+            continue;
+        }
+    }
+
+    ptable[child_pid].regs = ptable[parent_pid].regs;
+    ptable[child_pid].regs.reg_rax = 0;
+
+    ptable[child_pid].state = P_RUNNABLE;
+
+    return child_pid;
+
 }
 
 
@@ -369,6 +675,7 @@ int syscall_page_alloc(uintptr_t addr) {
 
 void schedule() {
     pid_t pid = current->pid;
+    // log_printf("called schedule from: %u\n", pid);
     for (unsigned spins = 1; true; ++spins) {
         pid = (pid + 1) % MAXNPROC;
         if (ptable[pid].state == P_RUNNABLE) {
